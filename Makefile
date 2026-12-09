@@ -2,7 +2,7 @@ CC ?= cc
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror
 
-v100-hbm2-overclock: main.c hbm_core.c hbm_core.h hbm_fleet.c hbm_fleet.h
+v100-hbm2-overclock: main.c platform_posix.h hbm_core.c hbm_core.h hbm_fleet.c hbm_fleet.h
 	$(CC) $(CFLAGS) -o $@ main.c hbm_core.c hbm_fleet.c
 
 v100-hbm2-memtest: memtest.c
@@ -18,7 +18,7 @@ test_fleet: test_fleet.c hbm_fleet.c hbm_fleet.h hbm_core.h
 	$(CC) $(CFLAGS) -o $@ test_fleet.c hbm_fleet.c
 
 # The real program against a fake card in ./simroot (Linux only).
-v100-sim: main.c sim_card.h hbm_core.c hbm_core.h hbm_fleet.c hbm_fleet.h
+v100-sim: main.c platform_posix.h sim_card.h hbm_core.c hbm_core.h hbm_fleet.c hbm_fleet.h
 	$(CC) $(CFLAGS) -Wno-unused-function -DHBM_OC_SIM 	    '-DSYSFS="simroot/sys"' '-DSTATE_DIR="simroot/state"' 	    '-DLOCK_PATH="simroot/lock"' -o $@ main.c hbm_core.c hbm_fleet.c
 
 .PHONY: test-cli

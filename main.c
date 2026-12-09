@@ -1,81 +1,18 @@
 /* v100-hbm2-overclock: raise Tesla V100 HBM2 clock in single 13.5 MHz steps.
- * Linux only (ppc64le or x86_64, little-endian). Needs root. */
+ * Linux (ppc64le or x86_64, little-endian, needs root) and Windows (needs
+ * PawnIO and an administrator shell). The platform parts are in
+ * platform_posix.h and platform_win.h. */
 #define _GNU_SOURCE
 #include "hbm_core.h"
 #include "hbm_fleet.h"
 
 #include <ctype.h>
-#include <dirent.h>
-#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
-
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "GPU registers are little-endian; big-endian hosts are not supported"
-#endif
-
-#ifndef HBM_OC_SIM
-#define SYSFS "/sys/bus/pci/devices"
-#define LOCK_PATH "/run/v100-hbm2-overclock.lock"
-#define STATE_DIR "/var/lib/v100-hbm2-overclock"
-#endif
-#define PROFILE_PATH STATE_DIR "/profiles"
 
 static volatile sig_atomic_t interrupted;
-static void on_signal(int sig) { (void)sig; interrupted = 1; }
-
-/* ---- MMIO ---------------------------------------------------------------- */
-
-static inline void io_barrier(void)
-{
-#if defined(__powerpc64__)
-    __asm__ __volatile__("sync" ::: "memory");
-#else
-    __sync_synchronize();
-#endif
-}
-
-static uint32_t mm_read32(void *ctx, uint32_t off)
-{
-    volatile uint32_t *p = (volatile uint32_t *)((volatile uint8_t *)ctx + off);
-    io_barrier();
-    uint32_t v = *p;
-    io_barrier();
-    return v;
-}
-
-static void mm_write32(void *ctx, uint32_t off, uint32_t val)
-{
-    volatile uint32_t *p = (volatile uint32_t *)((volatile uint8_t *)ctx + off);
-    io_barrier();
-    *p = val;
-    io_barrier();
-}
-
-static uint64_t mm_now_us(void *ctx)
-{
-    (void)ctx;
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
-    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
-}
-
-static void mm_sleep_us(void *ctx, uint32_t us)
-{
-    (void)ctx;
-    struct timespec t = { us / 1000000u, (long)(us % 1000000u) * 1000L };
-    while (nanosleep(&t, &t) != 0)
-        ;
-}
 
 /* ---- Cards --------------------------------------------------------------- */
 
@@ -91,24 +28,8 @@ static const model MODELS[] = {
     {0x1df5, "V100-SXM2-16GB", 65}, {0x1df6, "V100S-PCIE-32GB", 82},
 };
 
-static int read_hex_file(const char *bdf, const char *name, unsigned *out)
+static const model *find_model(unsigned device)
 {
-    char path[256];
-    snprintf(path, sizeof path, SYSFS "/%s/%s", bdf, name);
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return -1;
-    int ok = fscanf(f, "%x", out) == 1;
-    fclose(f);
-    return ok ? 0 : -1;
-}
-
-static const model *card_model(const char *bdf)
-{
-    unsigned vendor, device;
-    if (read_hex_file(bdf, "vendor", &vendor) || vendor != 0x10de ||
-        read_hex_file(bdf, "device", &device))
-        return NULL;
     for (size_t i = 0; i < sizeof MODELS / sizeof MODELS[0]; i++)
         if (MODELS[i].id == device)
             return &MODELS[i];
@@ -127,59 +48,34 @@ static int valid_bdf(const char *s)
     return 1;
 }
 
-#ifdef HBM_OC_SIM
-#define CARD_MAP_SIZE sizeof(uint32_t)
-#else
-#define CARD_MAP_SIZE BAR0_SIZE
-#endif
+typedef struct { char bdf[16]; const model *m; } card;
 
-static void close_card(const hbm_io *io) { munmap(io->ctx, CARD_MAP_SIZE); }
+typedef struct {
+    const char *bdf, *test;
+    unsigned min_seconds;
+    int max_temp, require_ecc;
+} check_cfg;
 
-#ifdef HBM_OC_SIM
-#include "sim_card.h" /* test build: a fake card instead of BAR0 */
+static int read_health(const char *bdf, hbm_health *h);
+
+#ifdef _WIN32
+#include "platform_win.h"
 #else
-static int open_card(const char *bdf, int writable, hbm_io *io)
-{
-    char path[256];
-    struct stat st;
-    snprintf(path, sizeof path, SYSFS "/%s/resource0", bdf);
-    int fd = open(path, (writable ? O_RDWR : O_RDONLY) | O_SYNC);
-    if (fd < 0) {
-        perror(path);
-        return -1;
-    }
-    if (fstat(fd, &st) || st.st_size < (off_t)BAR0_SIZE) {
-        fprintf(stderr, "%s: BAR0 is smaller than 16 MiB\n", path);
-        close(fd);
-        return -1;
-    }
-    void *map = mmap(NULL, BAR0_SIZE, PROT_READ | (writable ? PROT_WRITE : 0),
-                     MAP_SHARED, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED) {
-        perror("mmap BAR0 (kernel lockdown can forbid this)");
-        return -1;
-    }
-    *io = (hbm_io){ map, mm_read32, mm_write32, mm_now_us, mm_sleep_us };
-    return 0;
-}
+#include "platform_posix.h"
 #endif
 
 /* ---- Health data from nvidia-smi ----------------------------------------- */
 
 static int read_health(const char *bdf, hbm_health *h)
 {
-    char cmd[512], line[256], a[64], b[64], c[64];
-    snprintf(cmd, sizeof cmd,
-             "timeout 20 nvidia-smi -i %s --query-gpu=temperature.memory,"
-             "ecc.errors.corrected.volatile.total,"
-             "ecc.errors.uncorrected.volatile.total "
-             "--format=csv,noheader,nounits", bdf);
-    FILE *p = popen(cmd, "r");
+    char line[256], a[64], b[64], c[64];
+    FILE *p = pf_nvsmi_open(bdf, "temperature.memory,"
+                            "ecc.errors.corrected.volatile.total,"
+                            "ecc.errors.uncorrected.volatile.total", 1);
     if (!p)
         return -1;
     int got = fgets(line, sizeof line, p) != NULL;
-    if (pclose(p) != 0 || !got ||
+    if (pf_nvsmi_close(p) != 0 || !got ||
         sscanf(line, " %63[^,], %63[^,], %63[^\n]", a, b, c) != 3)
         return -1;
     char *end;
@@ -194,62 +90,6 @@ static int read_health(const char *bdf, hbm_health *h)
 }
 
 /* ---- Stability check ----------------------------------------------------- */
-
-typedef struct {
-    const char *bdf, *test;
-    unsigned min_seconds;
-    int max_temp, require_ecc;
-} check_cfg;
-
-static void kill_group(pid_t pid)
-{
-    int status;
-    kill(-pid, SIGKILL);
-    while (waitpid(pid, &status, 0) < 0 && !interrupted)
-        ;
-}
-
-/* Runs the test once, watching temperature while it runs. */
-static int run_test_once(const check_cfg *c, int *peak)
-{
-    pid_t pid = fork();
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        setpgid(0, 0);
-        signal(SIGPIPE, SIG_DFL);
-        setenv("HBM_OC_BDF", c->bdf, 1);
-        execl("/bin/sh", "sh", "-c", c->test, (char *)NULL);
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    for (unsigned tick = 0;; tick++) {
-        int status;
-        pid_t r = waitpid(pid, &status, WNOHANG);
-        if (r == pid)
-            return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
-        if (interrupted) {
-            kill_group(pid);
-            return -1;
-        }
-        if (tick % 10 == 0) {
-            hbm_health h;
-            if (read_health(c->bdf, &h)) {
-                printf("  cannot read temperature, stopping the test\n");
-                kill_group(pid);
-                return -1;
-            }
-            if (h.temp > *peak)
-                *peak = h.temp;
-            if (h.temp > c->max_temp) {
-                printf("  HBM %d C is above the %d C limit\n", h.temp, c->max_temp);
-                kill_group(pid);
-                return -1;
-            }
-        }
-        usleep(200000);
-    }
-}
 
 static int check_rung(void *ctx, unsigned ndiv)
 {
@@ -267,13 +107,13 @@ static int check_rung(void *ctx, unsigned ndiv)
         printf("  no ECC counters (ECC off?). Enable ECC or pass --no-ecc-check\n");
         return -1;
     }
-    uint64_t start = mm_now_us(NULL);
+    uint64_t start = pf_now_us();
     do {
-        if (run_test_once(c, &peak)) {
+        if (pf_run_test_once(c, &peak)) {
             printf("  FAIL: test did not pass\n");
             return -1;
         }
-    } while (mm_now_us(NULL) - start < (uint64_t)c->min_seconds * 1000000u);
+    } while (pf_now_us() - start < (uint64_t)c->min_seconds * 1000000u);
 
     if (read_health(c->bdf, &after)) {
         printf("  FAIL: nvidia-smi stopped answering\n");
@@ -301,46 +141,14 @@ static int check_rung(void *ctx, unsigned ndiv)
 
 /* ---- All cards and profiles ---------------------------------------------- */
 
-typedef struct { char bdf[16]; const model *m; } card;
-
-static int by_bdf(const void *a, const void *b)
-{
-    return strcmp(((const card *)a)->bdf, ((const card *)b)->bdf);
-}
-
-/* The V100 cards, in bus order. Only `only` if it is not NULL. */
-static int find_cards(card *out, int max, const char *only)
-{
-    DIR *d = opendir(SYSFS);
-    if (!d) {
-        perror(SYSFS);
-        return 0;
-    }
-    struct dirent *e;
-    int n = 0;
-    while ((e = readdir(d)) != NULL && n < max) {
-        const model *m;
-        if (!valid_bdf(e->d_name) || (only && strcmp(only, e->d_name)) ||
-            !(m = card_model(e->d_name)))
-            continue;
-        memcpy(out[n].bdf, e->d_name, 13);
-        out[n++].m = m;
-    }
-    closedir(d);
-    qsort(out, (size_t)n, sizeof *out, by_bdf);
-    return n;
-}
-
 static int read_uuid(const char *bdf, char uuid[HBM_UUID_LEN])
 {
-    char cmd[256], line[128];
-    snprintf(cmd, sizeof cmd, "timeout 20 nvidia-smi -i %s "
-             "--query-gpu=uuid --format=csv,noheader", bdf);
-    FILE *p = popen(cmd, "r");
+    char line[128];
+    FILE *p = pf_nvsmi_open(bdf, "uuid", 0);
     if (!p)
         return -1;
     int got = fgets(line, sizeof line, p) != NULL;
-    if (pclose(p) != 0 || !got)
+    if (pf_nvsmi_close(p) != 0 || !got)
         return -1;
     line[strcspn(line, " \r\n")] = 0;
     if (strlen(line) >= HBM_UUID_LEN)
@@ -353,7 +161,7 @@ static void load_profiles(hbm_profiles *set)
 {
     char line[160];
     set->n = 0;
-    FILE *f = fopen(PROFILE_PATH, "r");
+    FILE *f = fopen(pf_profile_path(), "r");
     if (!f)
         return;
     while (fgets(line, sizeof line, f)) {
@@ -371,10 +179,12 @@ static int save_profile(const char *uuid, unsigned ndiv, int failed)
     load_profiles(&set);
     if (hbm_profiles_put(&set, uuid, ndiv, failed))
         return -1;
-    mkdir(STATE_DIR, 0755);
-    FILE *f = fopen(PROFILE_PATH ".tmp", "w");
+    char tmp[300];
+    snprintf(tmp, sizeof tmp, "%s.tmp", pf_profile_path());
+    pf_make_state_dir();
+    FILE *f = fopen(tmp, "w");
     if (!f) {
-        perror(PROFILE_PATH);
+        perror(tmp);
         return -1;
     }
     for (size_t i = 0; i < set.n; i++) {
@@ -382,34 +192,24 @@ static int save_profile(const char *uuid, unsigned ndiv, int failed)
         if (!hbm_profile_format(&set.p[i], line, sizeof line))
             fputs(line, f);
     }
-    int ok = !fflush(f) && !fsync(fileno(f));
+    int ok = !fflush(f) && !pf_sync(f);
     ok = !fclose(f) && ok;
-    if (!ok || rename(PROFILE_PATH ".tmp", PROFILE_PATH)) {
-        perror(PROFILE_PATH);
+    if (!ok || pf_replace(tmp, pf_profile_path())) {
+        perror(pf_profile_path());
         return -1;
     }
     return 0;
-}
-
-static int take_lock(void)
-{
-    int fd = open(LOCK_PATH, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB)) {
-        close(fd);
-        fd = -1;
-    }
-    return fd;
 }
 
 /* Walks one card to ndiv (stock to go back). */
 static hbm_status set_card(const card *c, unsigned ndiv)
 {
     hbm_io io;
-    if (open_card(c->bdf, 1, &io))
+    if (pf_open_card(c->bdf, 1, &io))
         return HBM_ERR_CANARY;
     unsigned ceil = ndiv > c->m->stock_ndiv ? ndiv : NDIV_HARD_MAX;
     hbm_status s = hbm_walk(&io, ndiv, c->m->stock_ndiv, ceil);
-    close_card(&io);
+    pf_close_card(&io);
     if (s == HBM_OK)
         printf("%s: set to %.1f MHz\n", c->bdf, KHZ_OF(ndiv) / 1000.0);
     else
@@ -424,26 +224,6 @@ typedef struct {
     unsigned to, max_ndiv, min_seconds;
     int max_temp, require_ecc, retest;
 } boost_cfg;
-
-/* The memory test installed next to this program. */
-static int default_test(char *out, size_t len)
-{
-    char self[512];
-    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (n <= 0)
-        return -1;
-    self[n] = 0;
-    char *slash = strrchr(self, '/');
-    if (!slash || strchr(self, '\''))
-        return -1;
-    *slash = 0;
-    char path[600];
-    snprintf(path, sizeof path, "%s/v100-hbm2-memtest", self);
-    if (access(path, X_OK))
-        return -1;
-    int w = snprintf(out, len, "'%s'", path);
-    return w > 0 && (size_t)w < len ? 0 : -1;
-}
 
 /* Returns 0 on success, 3 if a card failed, 4 if one is stranded. */
 static int boost_card(const card *c, const boost_cfg *b)
@@ -483,12 +263,12 @@ static int boost_card(const card *c, const boost_cfg *b)
     }
 
     hbm_io io;
-    if (open_card(c->bdf, 1, &io))
+    if (pf_open_card(c->bdf, 1, &io))
         return 3;
     check_cfg k = { c->bdf, b->test, b->min_seconds, b->max_temp, b->require_ecc };
     unsigned good = 0;
     hbm_status s = hbm_climb(&io, target, stock, ceil, check_rung, &k, &good);
-    close_card(&io);
+    pf_close_card(&io);
     if (s != HBM_OK)
         printf("  %s\n", hbm_strerror(s));
     if (s == HBM_ERR_STRANDED)
@@ -525,7 +305,7 @@ static int run_apply(const card *cards, int n)
         /* At boot the driver may still be starting: wait up to 2 minutes. */
         int rc = read_uuid(cards[i].bdf, uuid);
         for (int tries = 0; rc && tries < 40 && !interrupted; tries++) {
-            sleep(3);
+            pf_sleep_s(3);
             rc = read_uuid(cards[i].bdf, uuid);
         }
         if (rc) {
@@ -597,7 +377,7 @@ static int run_guard(const card *cards, int n, unsigned interval, int max_temp,
             }
             if (!why)
                 continue;
-            int lock = take_lock();
+            int lock = pf_take_lock();
             if (lock < 0)
                 continue; /* a boost is running and has its own checks */
             printf("%s: %s, going back to stock\n", cards[i].bdf, why);
@@ -605,12 +385,12 @@ static int run_guard(const card *cards, int n, unsigned interval, int max_temp,
             if (p)
                 save_profile(uuid[i], p->ndiv, 1);
             tripped[i] = s == HBM_OK;
-            close(lock);
+            pf_drop_lock(lock);
             if (s == HBM_ERR_STRANDED)
                 return 4;
         }
         for (unsigned t = 0; t < interval && !interrupted; t++)
-            sleep(1);
+            pf_sleep_s(1);
     }
     return 0;
 }
@@ -622,7 +402,7 @@ static int show(const char *bdf, const model *m)
     hbm_io io;
     uint32_t coeff;
     double mhz[HBM_PLL_COUNT];
-    if (open_card(bdf, 0, &io))
+    if (pf_open_card(bdf, 0, &io))
         return -1;
     hbm_status s = hbm_survey(&io, &coeff);
     if (s != HBM_OK) {
@@ -640,14 +420,14 @@ static int show(const char *bdf, const model *m)
             printf("  meter: %s\n", hbm_strerror(s));
         }
     }
-    close_card(&io);
+    pf_close_card(&io);
     return s == HBM_OK ? 0 : -1;
 }
 
 static int status_all(void)
 {
     card cards[HBM_MAX_PROFILES];
-    int n = find_cards(cards, HBM_MAX_PROFILES, NULL), failed = 0;
+    int n = pf_find_cards(cards, HBM_MAX_PROFILES, NULL), failed = 0;
     for (int i = 0; i < n; i++)
         if (show(cards[i].bdf, cards[i].m))
             failed = 1;
@@ -774,7 +554,7 @@ int main(int argc, char **argv)
         return 2;
     }
     card cards[HBM_MAX_PROFILES];
-    int n = find_cards(cards, HBM_MAX_PROFILES, bdf);
+    int n = pf_find_cards(cards, HBM_MAX_PROFILES, bdf);
     if (!n) {
         fprintf(stderr, "%s\n", bdf ? "that is not a Tesla V100"
                                     : "no Tesla V100 found");
@@ -782,7 +562,7 @@ int main(int argc, char **argv)
     }
     char self_test[640];
     if (boost && !test) {
-        if (default_test(self_test, sizeof self_test)) {
+        if (pf_default_test(self_test, sizeof self_test)) {
             fprintf(stderr, "v100-hbm2-memtest not found next to v100-hbm2-overclock; pass --test\n");
             return 2;
         }
@@ -790,19 +570,12 @@ int main(int argc, char **argv)
     }
 
     /* The guard takes the lock only while it changes a card. */
-    if (!guard && take_lock() < 0) {
-        fprintf(stderr, "cannot lock %s (not root, or already running)\n", LOCK_PATH);
+    if (!guard && pf_take_lock() < 0) {
+        fprintf(stderr, "cannot lock %s (not root, or already running)\n", pf_lock_name());
         return 2;
     }
 
-    /* No SA_RESTART: a signal only sets the flag; the climb then steps back. */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_signal;
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGHUP, &sa, NULL);
-    signal(SIGPIPE, SIG_IGN);
+    pf_install_signals();
 
     if (boost) {
         boost_cfg k = { test, to, max_ndiv, min_seconds ? min_seconds : 180,
@@ -821,7 +594,7 @@ int main(int argc, char **argv)
     if (!min_seconds)
         min_seconds = 600;
     hbm_io io;
-    if (open_card(bdf, 1, &io))
+    if (pf_open_card(bdf, 1, &io))
         return 2;
 
     uint32_t coeff = 0;
@@ -841,8 +614,9 @@ int main(int argc, char **argv)
     }
     if (s != HBM_OK)
         fprintf(stderr, "%s: %s\n", bdf, hbm_strerror(s));
-    close_card(&io);
+    pf_close_card(&io);
     if (s != HBM_ERR_STRANDED)
         show(bdf, m);
     return s == HBM_OK ? 0 : s == HBM_ERR_STRANDED ? 4 : 3;
 }
+
