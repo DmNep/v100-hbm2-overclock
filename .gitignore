@@ -1,0 +1,7 @@
+/v100-hbm2-overclock
+/v100-hbm2-memtest
+/test_hbm
+/test_fleet
+/v100-sim
+/simroot/
+*.exe
