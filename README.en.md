@@ -17,9 +17,11 @@ One card: V100 SXM2 16 GB in an IBM AC922 (ppc64le), driver 550.54.15, water coo
 - A speed-up of a language model (Qwen4-35B-A3B) has **not been measured**: over three runs the spread (104–158 tok/s)
   was larger than any effect.
 
-`status`, `step`, `climb` and `restore` ran on that card. `boost`, `apply`, `guard` and the systemd service were added
-later and **have only been tested against a simulated card**. On x86_64 it builds and passes the tests but has not run
-on a real card. Not tested: long-term operation, air cooling, other V100 models, rollback after a real memory error.
+`status`, `step`, `climb` and `restore` ran on that card, and so did `boost` (every step up to 958.5 MHz), `apply` and
+`guard`: with the temperature limit set too low the guard put the card back to stock and marked its profile, and
+`apply` then skipped that card. The systemd service, start-up after a reboot and the other five cards **have not been
+tested**. On x86_64 it builds and passes the simulated tests but has not run on a real card. Not tested: long-term
+operation, air cooling, other V100 models, rollback after a real memory error.
 
 Windows is not supported yet.
 
