@@ -9,10 +9,10 @@ the firmware and neither reads nor changes voltage. A reboot restores stock cloc
 
 ## What has been tested
 
-One card: V100 SXM2 16 GB in an IBM AC922 (ppc64le), driver 550.54.15, water cooling, ECC on.
+Six V100 SXM2 16 GB cards in an IBM AC922 (ppc64le), driver 550.54.15, water cooling, ECC on.
 
-- Every step from 877.5 to 958.5 MHz (+9.2%) passed a 3-minute test, with no ECC errors or kernel messages, HBM up to
-  45 °C.
+- `boost` (steps from 877.5 to 958.5 MHz, +9.2%, 3-minute test each) has been run on **all six cards**: every step passed
+  on each, no ECC errors, HBM up to 45 °C.
 - 20 memory test passes: 23.3 s on average at stock, 21.8 s at 958.5 MHz (about 7% faster).
 - Qwen4-35B-A3B (Strata, one card, 20 pairs of runs with alternating clocks, identical prompt): decode speed
   102.1 → 104.3 tok/s, a gain of **+2.2%** (confidence interval 1.1–3.4 tok/s, higher in 17 of 20 pairs). First token
