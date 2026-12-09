@@ -3,10 +3,11 @@ Description=Tesla V100 HBM2 clock: apply tested profiles and guard them
 After=nvidia-persistenced.service
 
 [Service]
-ExecStartPre=/usr/local/sbin/v100-hbm2-overclock apply
+ExecStartPre=-/usr/local/sbin/v100-hbm2-overclock apply
 ExecStart=/usr/local/sbin/v100-hbm2-overclock guard
 ExecStopPost=/usr/local/sbin/v100-hbm2-overclock restore --all
 Restart=no
+TimeoutStartSec=600
 
 [Install]
 WantedBy=multi-user.target

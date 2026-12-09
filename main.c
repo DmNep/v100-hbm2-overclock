@@ -522,7 +522,13 @@ static int run_apply(const card *cards, int n)
     load_profiles(&set);
     for (int i = 0; i < n && !interrupted; i++) {
         char uuid[HBM_UUID_LEN];
-        if (read_uuid(cards[i].bdf, uuid)) {
+        /* At boot the driver may still be starting: wait up to 2 minutes. */
+        int rc = read_uuid(cards[i].bdf, uuid);
+        for (int tries = 0; rc && tries < 40 && !interrupted; tries++) {
+            sleep(3);
+            rc = read_uuid(cards[i].bdf, uuid);
+        }
+        if (rc) {
             printf("%s: nvidia-smi gives no UUID\n", cards[i].bdf);
             worst = 3;
             continue;
