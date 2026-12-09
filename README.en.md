@@ -14,8 +14,9 @@ One card: V100 SXM2 16 GB in an IBM AC922 (ppc64le), driver 550.54.15, water coo
 - Every step from 877.5 to 958.5 MHz (+9.2%) passed a 3-minute test, with no ECC errors or kernel messages, HBM up to
   45 °C.
 - 20 memory test passes: 23.3 s on average at stock, 21.8 s at 958.5 MHz (about 7% faster).
-- A speed-up of a language model (Qwen4-35B-A3B) has **not been measured**: over three runs the spread (104–158 tok/s)
-  was larger than any effect.
+- Qwen4-35B-A3B (Strata, one card, 20 pairs of runs with alternating clocks, identical prompt): decode speed
+  102.1 → 104.3 tok/s, a gain of **+2.2%** (confidence interval 1.1–3.4 tok/s, higher in 17 of 20 pairs). First token
+  after a long prompt is 1.7% faster. The effect is small: the model is not limited by memory alone.
 
 `status`, `step`, `climb` and `restore` ran on that card, and so did `boost` (every step up to 958.5 MHz), `apply` and
 `guard`: with the temperature limit set too low the guard put the card back to stock and marked its profile, and
